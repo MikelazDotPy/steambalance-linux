@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@oven/bun-linux-x64": "1.5.0"
+  }
+}

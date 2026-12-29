@@ -1,0 +1,53 @@
+{
+  "booster-addfunds": {
+    "apiVersion": 1,
+    "contextKinds": ["web", "main"],
+    "urlPatterns": ["^https://store\\.steampowered\\.com(/.*)?$"],
+    "grantedCapabilities": ["ui", "steam", "configs", "bus", "pages", "net"],
+    "allowedHosts": ["steambalance.cc"],
+    "subscribeTopics": [
+      "booster-checkout.keys.response",
+      "booster-checkout.keys.email-required",
+      "booster-checkout.keys.purchase-result",
+      "booster-checkout.keys.ready",
+      "booster-checkout.user.snapshot",
+      "booster-checkout.keys.config"
+    ]
+  },
+  "booster-checkout": {
+    "apiVersion": 1,
+    "contextKinds": ["main"],
+    "urlPatterns": [],
+    "grantedCapabilities": ["ui", "steam", "configs", "bus", "keys", "net", "trades"],
+    "allowedHosts": ["steambalance.cc"],
+    "subscribeTopics": [
+      "booster-addfunds.topup-requested",
+      "booster-addfunds.user.snapshot.request",
+      "booster-addfunds.keys.request",
+      "booster-addfunds.keys.purchase",
+      "booster-addfunds.keys.config.request",
+      "booster-skins.order.created",
+      "booster-skins.our-trades.request"
+    ]
+  },
+  "booster-rateaccount": {
+    "apiVersion": 1,
+    "contextKinds": ["main"],
+    "urlPatterns": [],
+    "grantedCapabilities": ["ui", "steam"]
+  },
+  "booster-skins": {
+    "apiVersion": 1,
+    "contextKinds": ["web", "main"],
+    "urlPatterns": ["^https://steamcommunity\\.com(/.*)?$"],
+    "grantedCapabilities": ["ui", "steam", "configs", "pages", "net", "bus"],
+    "allowedHosts": ["steambalance.cc"],
+    "subscribeTopics": ["booster-checkout.our-trades.result"]
+  },
+  "booster-viral": {
+    "apiVersion": 1,
+    "contextKinds": ["main"],
+    "urlPatterns": [],
+    "grantedCapabilities": ["ui", "steam"]
+  }
+}
