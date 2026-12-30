@@ -1,12 +1,15 @@
 import { kind, listening, Page, targets } from './cdp'
 import { Host, Session } from './bridge'
+import { sitePlugin } from './site'
 import type { Build } from './update'
 
 export const inspect = `(() => {
   const button=document.getElementById('booster-checkout__booster-topup')
+  const outcomes=window.__SB_PLUGINS_MANIFEST__ && window.__sb_internal?._pluginOutcomes || []
   return {
     button:!!button?.getClientRects().length,
-    plugins:window.__SB_PLUGINS_MANIFEST__ && window.__sb_internal?._pluginOutcomes?.map(p=>({id:p.pluginId,ok:p.ok}))||[]
+    siteReady:outcomes.some(p=>p.pluginId===${JSON.stringify(sitePlugin.id)} && p.ok),
+    plugins:outcomes.filter(p=>p.pluginId!==${JSON.stringify(sitePlugin.id)}).map(p=>({id:p.pluginId,ok:p.ok}))
   }
 })()`
 export async function connect(host: Host, pages: Awaited<ReturnType<typeof targets>>) {

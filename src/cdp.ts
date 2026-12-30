@@ -1,6 +1,8 @@
+import { siteOrigin } from './site'
+
 export const port = 16843
 export type Target = { id: string; type: string; title: string; url: string }
-export type Kind = 'main' | 'shared' | 'web'
+export type Kind = 'main' | 'shared' | 'web' | 'site'
 export function kind(t: Target): Kind | undefined {
   if (t.type !== 'page' || !URL.canParse(t.url)) return
   const u = new URL(t.url)
@@ -18,6 +20,7 @@ export function kind(t: Target): Kind | undefined {
     u.protocol === 'https:'
   )
     return 'web'
+  if (u.origin === siteOrigin && !u.username && !u.password) return 'site'
 }
 export function listening() {
   const check = Bun.spawnSync(['/usr/bin/ss', '-H', '-ltnp', 'sport = :' + port])
@@ -100,14 +103,14 @@ export class Page {
     await this.send('Runtime.enable')
     if (!this.unique) throw Error('Нет контекста страницы')
   }
-  private send(method: string, params: object = {}): Promise<any> {
+  private send(method: string, params: object = {}, timeout = 6000): Promise<any> {
     if (this.closed) return Promise.reject(Error('Окно закрыто'))
     const id = ++this.next
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(Error('Тайм-аут ' + method))
-      }, 6000)
+      }, timeout)
       this.pending.set(id, {
         resolve: (r) => {
           clearTimeout(timer)
@@ -124,13 +127,18 @@ export class Page {
   bind() {
     return this.send('Runtime.addBinding', { name: '__sb_native', executionContextId: this.context })
   }
-  async evaluate(expression: string) {
-    const r = await this.send('Runtime.evaluate', {
-      expression,
-      uniqueContextId: this.unique,
-      returnByValue: true,
-      silent: true,
-    })
+  async evaluate(expression: string, promiseTimeout?: number) {
+    const r = await this.send(
+      'Runtime.evaluate',
+      {
+        expression,
+        uniqueContextId: this.unique,
+        returnByValue: true,
+        silent: true,
+        awaitPromise: promiseTimeout !== undefined,
+      },
+      promiseTimeout,
+    )
     if (r.exceptionDetails)
       throw Error(
         'Ошибка JS: ' +

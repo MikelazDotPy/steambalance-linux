@@ -2,6 +2,14 @@ import { existsSync, readFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { home, save, type Build, type Plugin } from './update'
 import { Page, type Kind } from './cdp'
+import {
+  installSteamSiteApi,
+  installWebsiteApi,
+  siteOrigin,
+  sitePlugin,
+  siteTimeouts,
+  type SiteMethod,
+} from './site'
 import { version } from '../package.json'
 
 const stringify = JSON.stringify
@@ -79,6 +87,12 @@ export class Session {
   private readonly tokens = new Map<string, string>()
   private readonly resolver = 'sb_' + secret()
   private readonly dispatch = 'sb_' + secret()
+  private readonly siteApi = 'sb_' + secret()
+  private readonly siteFriends = 'sb_' + secret()
+  private readonly siteTopup = 'sb_' + secret()
+  private readonly siteToken = secret()
+  private readonly siteRequests = new Map<string, Promise<unknown>>()
+  private websiteCalls = 0
   readonly plugins: Plugin[]
   constructor(
     readonly host: Host,
@@ -94,8 +108,10 @@ export class Session {
       )
       .map((p) => ({ ...p, grantedCapabilities: p.grantedCapabilities.filter((c) => c !== 'trades') }))
     for (const id of [fw, ...this.plugins.map((p) => p.id)]) this.tokens.set(id, secret())
+    if (kind === 'main') this.tokens.set(sitePlugin.id, secret())
   }
   async install() {
+    if (this.kind === 'site') return this.installWebsite()
     const page = this.page
     const { scripts } = this.host.build
     const origin = this.kind === 'web' ? new URL(page.target.url).origin : 'https://steamloopback.host'
@@ -113,12 +129,13 @@ export class Session {
       injectorVersion: loaderVersion,
       contextKind: this.kind,
       userDisabledPlugins: [],
-      plugins: this.plugins,
+      plugins: this.kind === 'main' ? [...this.plugins, sitePlugin] : this.plugins,
       _sec: {
         frameworkToken: this.tokens.get(fw),
         resolverName: this.resolver,
         busDispatchName: this.dispatch,
         relaySecret: this.host.relaySecret,
+        ...(this.kind === 'main' && { friendsData: this.siteFriends, topupOpen: this.siteTopup }),
       },
     }
     // Register the original bundles in one JS task, before the framework drains its registry.
@@ -129,11 +146,123 @@ export class Session {
         scripts[id],
       )
     }
+    if (this.kind === 'main') {
+      const { id, version, apiVersion, contextKinds, grantedCapabilities } = sitePlugin
+      code.push(
+        'window.__SB_PLUGIN_BOOT__=' + stringify({ id, token: this.tokens.get(id) }),
+        'sb.plugins.register({...' +
+          stringify({
+            id,
+            version,
+            apiVersion,
+            contextKinds,
+            displayName: 'SteamBalance',
+            capabilities: grantedCapabilities,
+          }) +
+          ',init:(' +
+          installSteamSiteApi.toString() +
+          ').bind(null,' +
+          [this.siteApi, this.siteFriends, this.siteTopup].map((name) => stringify(name)).join(',') +
+          ')})',
+      )
+    }
     code.push(
       'delete window.__SB_PLUGIN_BOOT__',
       this.kind === 'shared' ? '!!window.__sb_relay_started' : '!!window.__sb_internal',
     )
     if (!(await page.evaluate(code.join('\n;\n')))) throw Error('Фреймворк не загрузился')
+  }
+  private get mainSession() {
+    return [...this.host.sessions.values()].find((s) => s.kind === 'main' && !s.page.closed)
+  }
+  private async installWebsite() {
+    const main = this.mainSession
+    if (
+      !main ||
+      !(await main.page.evaluate('typeof window[' + stringify(main.siteApi) + ']==="function"'))
+    )
+      throw Error('Мост сайта ожидает Steam')
+    this.page.onBinding = (payload) => void this.receiveWebsite(payload)
+    await this.page.bind()
+    const args = [siteOrigin, this.siteToken, this.resolver, this.host.setupId, siteTimeouts]
+    if (
+      !(await this.page.evaluate(
+        '(' + installWebsiteApi.toString() + ')(' + args.map((arg) => stringify(arg)).join(',') + ')',
+      ))
+    )
+      throw Error('Не удалось подключить мост сайта SteamBalance')
+  }
+  private async receiveWebsite(payload: string) {
+    if (payload.length > 512 || this.websiteCalls >= 8) return
+    let msg: { token: string; id: number; method: SiteMethod; expectedId?: string }
+    try {
+      msg = JSON.parse(payload)
+      if (
+        !msg ||
+        msg.token !== this.siteToken ||
+        !Number.isSafeInteger(msg.id) ||
+        typeof msg.method !== 'string' ||
+        !Object.hasOwn(siteTimeouts, msg.method)
+      )
+        return
+      if (
+        msg.expectedId !== undefined &&
+        (msg.method !== 'getStoreCountry' ||
+          typeof msg.expectedId !== 'string' ||
+          !/^\d{17}$/.test(msg.expectedId))
+      )
+        return
+    } catch {
+      return
+    }
+    this.websiteCalls++
+    let ok = false
+    let result: unknown = 'Не удалось получить данные из Steam'
+    try {
+      const main = this.mainSession
+      if (main) {
+        result = await main.callSteamFromSite(msg.method, msg.expectedId)
+        ok = true
+      }
+    } catch {
+      // Browser clients get a generic failure; profile data is never written to logs.
+    } finally {
+      this.websiteCalls--
+    }
+    await this.page
+      .evaluate(
+        'window[' +
+          stringify(this.resolver) +
+          ']?.(' +
+          msg.id +
+          ',' +
+          ok +
+          ',JSON.parse(' +
+          stringify(stringify(result ?? null)) +
+          '))',
+      )
+      .catch(() => {})
+  }
+  private async callSteamFromSite(method: SiteMethod, expectedId?: string) {
+    const key = method + (expectedId ?? '')
+    const pending = this.siteRequests.get(key)
+    if (pending) return pending
+    if (this.siteRequests.size >= 8) throw Error('Мост Steam занят')
+    const expression =
+      'window[' +
+      stringify(this.siteApi) +
+      '](' +
+      stringify(method) +
+      ',' +
+      (stringify(expectedId) ?? 'undefined') +
+      ')'
+    const call = this.page.evaluate(expression, siteTimeouts[method])
+    this.siteRequests.set(key, call)
+    try {
+      return await call
+    } finally {
+      this.siteRequests.delete(key)
+    }
   }
   private async receive(payload: string) {
     let msg: any
@@ -238,8 +367,16 @@ export class Session {
   }
   async stop() {
     try {
+      if (this.kind === 'site') {
+        await this.page.evaluate('window[' + stringify(this.resolver) + ']?.(null)')
+        return
+      }
       await this.page.evaluate(
-        'window.__sb_internal?.rollbackAll();window.__sb_relay_teardown?.();delete window.__SB_PLUGINS_MANIFEST__;delete window.__SB_BOOSTER_UUID__;void 0',
+        'window.__sb_internal?.rollbackAll();window.__sb_relay_teardown?.();delete window.__SB_PLUGINS_MANIFEST__;delete window.__SB_BOOSTER_UUID__;' +
+          [this.siteApi, this.siteFriends, this.siteTopup]
+            .map((name) => 'delete window[' + stringify(name) + ']')
+            .join(';') +
+          ';void 0',
       )
     } finally {
       this.page.close()

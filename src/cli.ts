@@ -74,9 +74,10 @@ async function status() {
   const page = new Page(t)
   try {
     await page.open()
-    const { button, plugins } = await page.evaluate(inspect)
+    const { button, plugins, siteReady } = await page.evaluate(inspect)
     console.log('Кнопка «Пополнить»:', button ? 'видна' : 'не найдена')
     console.log('Инициализировано плагинов:', plugins.filter((p: any) => p.ok).length)
+    console.log('Мост сайта SteamBalance:', siteReady ? 'готов' : 'не готов')
   } finally {
     page.close()
   }

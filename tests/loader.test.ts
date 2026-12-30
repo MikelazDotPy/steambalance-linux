@@ -21,13 +21,17 @@ test('Только окна интерфейса и разрешённые HTTPS
   expect(kind(shared)).toBe('shared')
   expect(kind(store)).toBe('web')
   expect(kind(target('https://steamcommunity.com/market/'))).toBe('web')
+  expect(kind(target('https://steambalance.cc/booster/viral'))).toBe('site')
+  expect(kind(target('https://steambalance.cc/booster/catalogue'))).toBe('site')
   expect(kind({ ...main, title: 'Friends' })).toBeUndefined()
   for (const url of [
     'http://store.steampowered.com/',
     'https://store.steampowered.com.example.org/',
     'https://steamcommunity.com:8443/',
     'https://example.com/',
-    'https://steambalance.cc',
+    'http://steambalance.cc',
+    'https://steambalance.cc:8443/',
+    'https://steambalance.cc.example.org/',
     'about:blank',
   ])
     expect(kind(target(url))).toBeUndefined()
