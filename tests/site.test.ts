@@ -3,7 +3,7 @@ import { runInNewContext } from 'node:vm'
 import { installSteamSiteApi, installWebsiteApi, siteOrigin, siteTimeouts } from '../src/site'
 
 test('Страница получает только предусмотренные команды с привязкой к окну SteamBalance', async () => {
-  const requests: { id: number; method: string; token: string }[] = []
+  const requests: { id: number; method: string; token: string; amount?: number }[] = []
   const window = {
     top: null as unknown,
     dispatchEvent: () => true,
@@ -30,7 +30,7 @@ test('Страница получает только предусмотренн�
   window.top = window
   expect(runInNewContext(code, context)).toBe(true)
   const page = window as typeof window & {
-    SteamBooster: { getSteamId(): Promise<unknown>; openTopup(): Promise<unknown> }
+    SteamBooster: { getSteamId(): Promise<unknown>; openTopup(amount?: number): Promise<unknown> }
     resolveSteam(id: number | null, ok?: boolean, result?: unknown): void
   }
   expect(await page.SteamBooster.openTopup()).toEqual({ ok: false })
@@ -39,6 +39,12 @@ test('Страница получает только предусмотренн�
   expect(requests).toEqual([{ id: 1, method: 'getSteamId', token: 'fixture-token' }])
   page.resolveSteam(1, true, { steamId: '76561198000000001' })
   expect(await reply).toEqual({ steamId: '76561198000000001' })
+  context.navigator.userActivation.isActive = true
+  expect(await page.SteamBooster.openTopup(-1)).toEqual({ ok: false })
+  const popup = page.SteamBooster.openTopup(150)
+  expect(requests[1]).toEqual({ id: 2, method: 'openTopup', token: 'fixture-token', amount: 150 })
+  page.resolveSteam(2, true, { ok: true })
+  expect(await popup).toEqual({ ok: true })
   page.resolveSteam(null)
   expect(page.SteamBooster).toBeUndefined()
 })

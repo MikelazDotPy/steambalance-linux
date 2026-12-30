@@ -36,13 +36,18 @@ test('Только окна интерфейса и разрешённые HTTPS
   ])
     expect(kind(target(url))).toBeUndefined()
 })
-test('Маршрутизация плагинов и отключение обменов', () => {
+test('Маршрутизация плагинов и выдача API обменов только Checkout', () => {
   const host = new Host(dummy)
   const session = (t: Target) => new Session(host, new Page(t), kind(t)!)
   expect(session(shared).plugins).toHaveLength(0)
   expect(session(main).plugins).toHaveLength(5)
-  expect(session(main).plugins.flatMap((p) => p.grantedCapabilities)).not.toContain('trades')
+  expect(
+    session(main)
+      .plugins.filter((plugin) => plugin.grantedCapabilities.includes('trades'))
+      .map((plugin) => plugin.id),
+  ).toEqual([checkout.id])
   expect(session(store).plugins.map((p) => p.id)).toEqual(['booster-addfunds'])
+  expect(session(store).plugins.flatMap((p) => p.grantedCapabilities)).not.toContain('trades')
   expect(session(target('https://steamcommunity.com/')).plugins.map((p) => p.id)).toEqual([
     'booster-skins',
   ])
@@ -135,5 +140,40 @@ test('Откат на диске проверяет SHA-256 и сохраняе�
     expect(JSON.parse(readFileSync(state, 'utf8'))).toEqual({ current, previous })
   } finally {
     rmSync(fixture, { recursive: true, force: true })
+  }
+})
+
+test('Переключатель сохраняется только для того Steam-аккаунта, в котором его включили', async () => {
+  const config = mkdtempSync(join(tmpdir(), 'sbl-test-trades-'))
+  try {
+    const page = new Page(main)
+    let source = ''
+    let account = '76561198000000001'
+    page.bind = async () => {}
+    page.evaluate = async (expr) => {
+      if (expr.includes(']("getSteamId",undefined)')) return { steamId: account }
+      source = expr
+      return true
+    }
+    await new Session(new Host(dummy, config), page, 'main').install()
+    const boot = source
+      .split('window.__SB_PLUGIN_BOOT__=')
+      .find((s) => s.startsWith(`{"id":"${checkout.id}",`))!
+    const { token } = JSON.parse(boot.split('\n')[0])
+    const send = async (op: string, args: object) => {
+      page.onBinding!(JSON.stringify({ pluginId: checkout.id, token, requestId: 2, op, args }))
+      await Bun.sleep(0)
+      return source
+    }
+    const name = 'trade_auto_accept'
+    expect(await send('config_read', { name })).toContain('enabled\\":false')
+    expect(await send('trades_accept', {})).toContain('disabled')
+    expect(await send('config_write', { name, data: { enabled: true } })).not.toContain('unavailable')
+    expect(await send('config_read', { name })).toContain('enabled\\":true')
+    account = '76561198000000002'
+    expect(await send('config_read', { name })).toContain('enabled\\":false')
+    expect(await send('trades_accept', {})).toContain('disabled')
+  } finally {
+    rmSync(config, { force: true, recursive: true })
   }
 })

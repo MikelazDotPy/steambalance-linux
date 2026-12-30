@@ -46,12 +46,14 @@ export async function targets(): Promise<Target[]> {
 export class Page {
   private socket!: WebSocket
   private next = 0
+  private backgroundTargets = new Set<string>()
   private pending = new Map<number, { resolve: (value: any) => void; reject: (err: Error) => void }>()
+  private frameId?: string
   private context?: number
   private unique?: string
   onBinding?: (s: string) => void
   get closed() {
-    return this.socket.readyState >= 2
+    return !this.socket || this.socket.readyState >= 2
   }
   constructor(readonly target: Target) {}
   async open() {
@@ -71,6 +73,7 @@ export class Page {
       } else if (
         method === 'Runtime.executionContextCreated' &&
         p.context.auxData?.isDefault &&
+        p.context.auxData.frameId === this.frameId &&
         !this.context
       ) {
         this.context = p.context.id
@@ -100,6 +103,9 @@ export class Page {
         fail(Error('Ошибка подключения CDP'))
       }
     })
+    const { frameTree } = await this.send('Page.getFrameTree')
+    this.frameId = frameTree?.frame?.id
+    if (!this.frameId) throw Error('Нет верхнего фрейма страницы')
     await this.send('Runtime.enable')
     if (!this.unique) throw Error('Нет контекста страницы')
   }
@@ -123,6 +129,24 @@ export class Page {
       })
       this.socket.send(JSON.stringify({ id, method, params }))
     })
+  }
+  async createBackgroundTarget(url: string) {
+    const { targetId } = await this.send('Target.createTarget', { url, background: true })
+    if (typeof targetId !== 'string' || !/^[a-f0-9-]{8,64}$/i.test(targetId)) {
+      throw Error('Steam не вернул идентификатор вкладки')
+    }
+    this.backgroundTargets.add(targetId)
+    return targetId
+  }
+  async closeTarget(targetId: string) {
+    try {
+      return await this.send('Target.closeTarget', { targetId })
+    } finally {
+      this.backgroundTargets.delete(targetId)
+    }
+  }
+  async closeBackgroundTargets() {
+    await Promise.allSettled([...this.backgroundTargets].map((id) => this.closeTarget(id)))
   }
   bind() {
     return this.send('Runtime.addBinding', { name: '__sb_native', executionContextId: this.context })
@@ -149,6 +173,6 @@ export class Page {
     return r.result.value
   }
   close() {
-    this.socket.close()
+    this.socket?.close()
   }
 }

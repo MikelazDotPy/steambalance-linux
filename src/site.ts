@@ -131,14 +131,15 @@ export function installSteamSiteApi(
         })),
       }
     },
-    openTopup: () => native[topupName](),
+    openTopup: (amount?: number) => native[topupName](amount),
   }
 
   Object.defineProperty(window, name, {
     configurable: true,
-    value: (method: SiteMethod, expectedId?: string) => {
+    value: (method: SiteMethod, arg?: string | number) => {
       if (signal.aborted || !Object.hasOwn(methods, method)) throw Error('Команда недоступна')
-      return methods[method](expectedId)
+      if (method === 'openTopup') return methods.openTopup(typeof arg === 'number' ? arg : undefined)
+      return methods[method](typeof arg === 'string' ? arg : undefined)
     },
   })
   return () => {
@@ -160,7 +161,7 @@ export function installWebsiteApi(
   const pending = new Map<number, (ok: boolean, value: unknown) => void>()
   let sequence = 0
   let closed = false
-  function call(method: SiteMethod, expectedId?: string) {
+  function call(method: SiteMethod, args?: { expectedId?: string; amount?: number }) {
     if (closed || pending.size >= 8) return Promise.reject(Error('SteamBooster недоступен'))
     return new Promise((resolve, reject) => {
       const id = ++sequence
@@ -173,7 +174,7 @@ export function installWebsiteApi(
       const timer = setTimeout(() => finish(false, 'Steam не ответил вовремя'), timeouts[method] + 250)
       pending.set(id, finish)
       try {
-        send(JSON.stringify({ token, id, method, expectedId }))
+        send(JSON.stringify({ token, id, method, ...args }))
       } catch {
         finish(false, 'SteamBooster недоступен')
       }
@@ -183,12 +184,13 @@ export function installWebsiteApi(
     isSteamBooster: true,
     setupId,
     getSteamId: () => call('getSteamId'),
-    getStoreCountry: (steamId?: string) => call('getStoreCountry', steamId),
+    getStoreCountry: (steamId?: string) => call('getStoreCountry', { expectedId: steamId }),
     getRateAccountData: () => call('getRateAccountData'),
     getFriends: () => call('getFriends'),
-    openTopup: () =>
-      navigator.userActivation?.isActive
-        ? call('openTopup').catch(() => ({ ok: false }))
+    openTopup: (amount?: number) =>
+      navigator.userActivation?.isActive &&
+      (amount === undefined || (Number.isSafeInteger(amount) && amount > 0))
+        ? call('openTopup', { amount }).catch(() => ({ ok: false }))
         : Promise.resolve({ ok: false }),
   })
   Object.defineProperty(window, 'SteamBooster', { configurable: true, value: api })

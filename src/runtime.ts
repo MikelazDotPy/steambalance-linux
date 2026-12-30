@@ -82,6 +82,7 @@ export async function runHost(build: Build, signal: AbortSignal) {
       await Bun.sleep(ready ? 1500 : 700)
     }
   } finally {
+    host.stopping = true
     await Promise.allSettled([...host.sessions.values()].map((s) => s.stop()))
   }
 }

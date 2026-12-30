@@ -1,7 +1,9 @@
 import { existsSync, readFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { home, save, type Build, type Plugin } from './update'
-import { Page, type Kind } from './cdp'
+import { Page, targets, type Kind } from './cdp'
+import { acceptTrade, accountPattern, expectedItem, findTrade, validOfferID } from './trades'
+import { renameTab } from './windows'
 import {
   installSteamSiteApi,
   installWebsiteApi,
@@ -15,8 +17,10 @@ import { version } from '../package.json'
 const stringify = JSON.stringify
 const secret = () => crypto.randomUUID().replaceAll('-', '')
 const fw = 'booster-framework'
+const checkout = 'booster-checkout'
+const tradeSetting = 'trade_auto_accept'
 const loaderVersion = version + '-linux'
-const configDir = join(home, 'configs')
+const defaultConfigDir = join(home, 'configs')
 const denied = () => {
   throw Error('Операция недоступна')
 }
@@ -80,7 +84,12 @@ export class Host {
   readonly setupId = crypto.randomUUID()
   readonly transientConfigs = new Map<string, unknown>()
   readonly countries = new Map<string, string>()
-  constructor(readonly build: Build) {}
+  readonly activeTrades = new Set<string>()
+  stopping = false
+  constructor(
+    readonly build: Build,
+    readonly configDir = defaultConfigDir,
+  ) {}
 }
 export class Session {
   readonly page: Page
@@ -100,13 +109,11 @@ export class Session {
     readonly kind: Kind,
   ) {
     this.page = page
-    this.plugins = host.build.plugins
-      .filter(
-        (p) =>
-          p.contextKinds.includes(kind) &&
-          (kind !== 'web' || p.urlPatterns.some((re) => new RegExp(re).test(page.target.url))),
-      )
-      .map((p) => ({ ...p, grantedCapabilities: p.grantedCapabilities.filter((c) => c !== 'trades') }))
+    this.plugins = host.build.plugins.filter(
+      (p) =>
+        p.contextKinds.includes(kind) &&
+        (kind !== 'web' || p.urlPatterns.some((re) => new RegExp(re).test(page.target.url))),
+    )
     for (const id of [fw, ...this.plugins.map((p) => p.id)]) this.tokens.set(id, secret())
     if (kind === 'main') this.tokens.set(sitePlugin.id, secret())
   }
@@ -193,8 +200,8 @@ export class Session {
       throw Error('Не удалось подключить мост сайта SteamBalance')
   }
   private async receiveWebsite(payload: string) {
-    if (payload.length > 512 || this.websiteCalls >= 8) return
-    let msg: { token: string; id: number; method: SiteMethod; expectedId?: string }
+    if (this.host.stopping || payload.length > 512 || this.websiteCalls >= 8) return
+    let msg: { token: string; id: number; method: SiteMethod; expectedId?: string; amount?: number }
     try {
       msg = JSON.parse(payload)
       if (
@@ -212,6 +219,11 @@ export class Session {
           !/^\d{17}$/.test(msg.expectedId))
       )
         return
+      if (
+        msg.amount !== undefined &&
+        (msg.method !== 'openTopup' || !Number.isSafeInteger(msg.amount) || msg.amount <= 0)
+      )
+        return
     } catch {
       return
     }
@@ -221,7 +233,7 @@ export class Session {
     try {
       const main = this.mainSession
       if (main) {
-        result = await main.callSteamFromSite(msg.method, msg.expectedId)
+        result = await main.callSteamFromSite(msg.method, msg.expectedId ?? msg.amount)
         ok = true
       }
     } catch {
@@ -243,8 +255,8 @@ export class Session {
       )
       .catch(() => {})
   }
-  private async callSteamFromSite(method: SiteMethod, expectedId?: string) {
-    const key = method + (expectedId ?? '')
+  private async callSteamFromSite(method: SiteMethod, argument?: string | number) {
+    const key = method + ':' + (argument ?? '')
     const pending = this.siteRequests.get(key)
     if (pending) return pending
     if (this.siteRequests.size >= 8) throw Error('Мост Steam занят')
@@ -254,7 +266,7 @@ export class Session {
       '](' +
       stringify(method) +
       ',' +
-      (stringify(expectedId) ?? 'undefined') +
+      (stringify(argument) ?? 'undefined') +
       ')'
     const call = this.page.evaluate(expression, siteTimeouts[method])
     this.siteRequests.set(key, call)
@@ -265,6 +277,7 @@ export class Session {
     }
   }
   private async receive(payload: string) {
+    if (this.host.stopping) return
     let msg: any
     try {
       if (Buffer.byteLength(payload) > 65536) return
@@ -274,6 +287,7 @@ export class Session {
       return
     }
     const { requestId, op, pluginId, args } = msg
+    if (!Number.isSafeInteger(requestId) || requestId <= 0) return
     let response: object
     try {
       response = { ok: true, result: await this.invoke(op, pluginId, args) }
@@ -282,7 +296,6 @@ export class Session {
       if (typeof op === 'string' && /^[a-zA-Z_\.]{1,48}$/.test(op))
         console.warn('Операция не выполнена:', pluginId, op)
     }
-    if (!Number.isSafeInteger(requestId)) return
     await this.page
       .evaluate(
         'window[' +
@@ -295,18 +308,97 @@ export class Session {
       )
       .catch(() => {})
   }
+  private async currentAccount(): Promise<string | undefined> {
+    try {
+      const current = (await this.callSteamFromSite('getSteamId')) as { steamId?: unknown }
+      if (typeof current?.steamId === 'string' && accountPattern.test(current.steamId)) {
+        return current.steamId
+      }
+    } catch {
+      // The main window has not established its account yet.
+    }
+  }
+  private tradeSettingFile(account: string) {
+    return join(this.host.configDir, checkout + '-' + tradeSetting + '-' + account + '.json')
+  }
+  private isTradeEnabled(account: string) {
+    try {
+      return JSON.parse(readFileSync(this.tradeSettingFile(account), 'utf8'))?.enabled === true
+    } catch {
+      return false
+    }
+  }
+  private async configureTrades(op: string, data: unknown) {
+    const account = await this.currentAccount()
+    if (op === 'config_read') return { data: { enabled: !!account && this.isTradeEnabled(account) } }
+    const enabled = (data as { enabled?: unknown } | null)?.enabled
+    if (!account || typeof enabled !== 'boolean') return denied()
+    save(this.tradeSettingFile(account), { enabled })
+    return { ok: true }
+  }
+  private async invokeTrade(op: string, args: any) {
+    const account = await this.currentAccount()
+    const disabled = { status: 'failed', reason: 'disabled' }
+    if (!account || !this.isTradeEnabled(account)) {
+      return op === 'trades_find' ? { status: 'not_found' } : disabled
+    }
+    if (op === 'trades_notify') {
+      const messages: Record<string, string> = {
+        accepted: 'Обмен принят',
+        needs_confirmation: 'Steam просит подтвердить обмен',
+        not_accepted: 'Steam не принял обмен автоматически',
+      }
+      const title = Object.hasOwn(messages, args?.kind) ? messages[args.kind] : undefined
+      if (!title || typeof args.item !== 'string' || args.item.length > 300) return denied()
+      Bun.spawn(['/usr/bin/notify-send', '--', 'SteamBalance Linux', title + ': ' + args.item], {
+        stdout: 'ignore',
+        stderr: 'ignore',
+      }).unref()
+      return {}
+    }
+    const item = expectedItem(args?.expected)
+    if (!item)
+      return op === 'trades_find'
+        ? { status: 'not_found' }
+        : { status: 'skipped', reason: 'unverified_item' }
+    const shared = [...this.host.sessions.values()].find((s) => s.kind === 'shared' && !s.page.closed)
+    if (!shared) return { status: 'failed', reason: 'steam_unavailable' }
+    const access = {
+      account,
+      relay: shared.page,
+      stillEnabled: async () =>
+        this.isTradeEnabled(account) && (await this.currentAccount()) === account,
+    }
+    if (op === 'trades_find') return findTrade(access, item)
+    const offer = args.tradeofferid
+    if (!validOfferID(offer)) return { status: 'skipped', reason: 'invalid_offer' }
+    if (this.host.activeTrades.has(offer)) return { status: 'failed', reason: 'busy' }
+    this.host.activeTrades.add(offer)
+    try {
+      return await acceptTrade(access, offer, item)
+    } finally {
+      this.host.activeTrades.delete(offer)
+    }
+  }
   private async invoke(op: string, id: string, args: any) {
     const plugin = this.plugins.find((p) => p.id === id)
     const has = (c: string) => plugin?.grantedCapabilities.includes(c)
     if (op === 'log' || op === 'logUserData') return {}
     if (op === 'get_setup_id' && id === fw) return { setupId: this.host.setupId }
     if (op === 'net_fetch' && plugin && has('net')) return request(args, plugin, this.host)
+    if (
+      id === checkout &&
+      this.kind === 'main' &&
+      has('trades') &&
+      ['trades_accept', 'trades_find', 'trades_notify'].includes(op)
+    )
+      return this.invokeTrade(op, args)
     if ((op === 'config_write' || op === 'config_read') && has('configs')) {
-      mkdirSync(configDir, { mode: 0o700, recursive: true })
-      const file = join(configDir, id + '-' + configName(args.name) + '.json')
-      if (args.name === 'trade_auto_accept') {
-        if (op === 'config_write' && args.data?.enabled) return denied()
-        return { ok: true, data: { enabled: false } }
+      mkdirSync(this.host.configDir, { mode: 0o700, recursive: true })
+      const file = join(this.host.configDir, id + '-' + configName(args.name) + '.json')
+      if (args.name === tradeSetting) {
+        if (id !== checkout || this.kind !== 'main' || !has('trades')) return denied()
+        return this.configureTrades(op, args.data)
       }
       if (args.name === 'trade_urls') {
         if (op === 'config_write') this.host.transientConfigs.set(file, args.data)
@@ -360,13 +452,14 @@ export class Session {
       return {}
     }
     if (this.kind === 'shared' && op === 'listPageTargetIds')
-      return { targetIds: [...this.host.sessions.keys()] }
-    if (this.kind === 'shared' && ['setNativeWindowTitle', 'injectTabTitleOverride'].includes(op))
-      return { ok: false }
+      return { targetIds: (await targets()).filter((t) => t.type === 'page').map((t) => t.id) }
+    if (this.kind === 'shared' && op === 'injectTabTitleOverride') return renameTab(args)
+    if (this.kind === 'shared' && op === 'setNativeWindowTitle') return { ok: false }
     return denied()
   }
   async stop() {
     try {
+      if (this.kind === 'shared') await this.page.closeBackgroundTargets()
       if (this.kind === 'site') {
         await this.page.evaluate('window[' + stringify(this.resolver) + ']?.(null)')
         return
