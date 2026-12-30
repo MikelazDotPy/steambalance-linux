@@ -4,6 +4,7 @@ import { home, save, type Build, type Plugin } from './update'
 import { Page, targets, type Kind } from './cdp'
 import { acceptTrade, accountPattern, expectedItem, findTrade, validOfferID } from './trades'
 import { renameTab } from './windows'
+import { patchCheckoutPopup } from './popup-compat'
 import {
   installSteamSiteApi,
   installWebsiteApi,
@@ -146,7 +147,14 @@ export class Session {
       },
     }
     // Register the original bundles in one JS task, before the framework drains its registry.
-    const code = ['window.__SB_PLUGINS_MANIFEST__=' + stringify(manifest), scripts[fw]]
+    let framework = scripts[fw]
+    if (this.kind === 'shared' && typeof framework === 'string') {
+      const compat = patchCheckoutPopup(framework)
+      framework = compat.source
+      if (!compat.applied)
+        console.warn('Linux popup: структура новой сборки изменилась, используется оригинал')
+    }
+    const code = ['window.__SB_PLUGINS_MANIFEST__=' + stringify(manifest), framework]
     for (const { id } of this.plugins) {
       code.push(
         'window.__SB_PLUGIN_BOOT__=' + stringify({ id, token: this.tokens.get(id) }),
