@@ -1,0 +1,55 @@
+# SteamBalance Linux. Измените значения, проверьте ./steambalance permissions
+# и перезапустите загрузчик. Обновления плагинов этот файл не меняют.
+
+# API доступен только на https://steambalance.cc в верхней вкладке Steam.
+# false скрывает метод на странице и запрещает его вызов в загрузчике.
+[site]
+enabled = true
+setupId = true
+getSteamId = true
+getStoreCountry = true
+getRateAccountData = true
+getFriends = true
+getFriendData = true
+getTradeAutoAccept = true
+openTopup = true
+openFriendChat = true
+purchaseKey = true
+activateKey = true
+setTradeAutoAccept = true
+
+# Полный ответ штатных сборщиков. Можно урезать отдельные группы полей.
+[data]
+email = true                # email и email_validated
+wallet = true               # баланс числом и форматированной строкой
+accountDetails = true       # аватар в виде данных, ограничения и семейный режим
+inventoryDetails = true     # все предметы, их ID, свойства и статистика по играм
+friendDetails = true        # прозвища, статус, текущая игра и последнее посещение
+partialResults = true       # разрешить данные с ready=false или partial=true
+
+# Дополнительные ограничения Linux. true включает проверку.
+[guards]
+requireUserGesture = false  # недавнее действие пользователя для пяти команд сайта
+confirmPurchase = false     # запрос zenity перед созданием заказа на ключ
+confirmActivation = false   # запрос zenity перед активацией ключа
+confirmTradeSetting = false # запрос zenity перед сменой настройки автопринятия
+apiOnly = false             # ограничить sb.net путями /api/
+
+# Возможности загрузчика. Разрешение обменов само по себе их не включает.
+[native]
+persistentSetupId = true
+logUserData = true
+persistTradeUrls = true
+netGet = true
+netPost = true
+trades = true
+tradeNotifications = true
+windowTitles = true
+
+# Полное отключение плагина во всех окнах.
+[plugins]
+booster-addfunds = true
+booster-checkout = true
+booster-rateaccount = true
+booster-skins = true
+booster-viral = true

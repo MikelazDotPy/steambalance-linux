@@ -20,7 +20,7 @@ export function kind(t: Target): Kind | undefined {
     u.protocol === 'https:'
   )
     return 'web'
-  if (u.origin === siteOrigin && !u.username && !u.password) return 'site'
+  if (u.protocol === 'https:' && u.origin === siteOrigin && !u.username && !u.password) return 'site'
 }
 export function listening() {
   const check = Bun.spawnSync(['/usr/bin/ss', '-H', '-ltnp', 'sport = :' + port])

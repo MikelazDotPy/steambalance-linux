@@ -74,10 +74,10 @@ export async function inspectOffer(
 ): Promise<Inspection> {
   const steam = window as TradePage
   if (location.origin !== 'https://steamcommunity.com' || String(steam.g_steamID) !== account) {
-    return { status: 'failed', reason: 'steam_sign_in' }
+    return { status: 'failed', reason: 'no_session' }
   }
   if (location.pathname !== '/tradeoffer/' + offer + '/') {
-    return { status: 'failed', reason: 'not_found' }
+    return { status: 'skipped', reason: 'not_found' }
   }
   const state = steam.GTradeStateManager
   const items = steam.g_rgCurrentTradeStatus
@@ -86,7 +86,7 @@ export async function inspectOffer(
     String(state.m_nTradeOfferID) !== offer ||
     state.m_eTradeOfferState !== state.TRADE_OFFER_STATE_VIEW
   ) {
-    return { status: 'failed', reason: 'not_active' }
+    return { status: 'skipped', reason: 'not_active' }
   }
   if (
     !Array.isArray(items.me?.assets) ||
@@ -98,21 +98,24 @@ export async function inspectOffer(
     items.them.currency.length ||
     items.them.assets.length !== 1
   )
-    return { status: 'skipped', reason: 'unexpected_items' }
+    return {
+      status: 'skipped',
+      reason: items.me?.assets?.length || items.me?.currency?.length ? 'gives_items' : 'item_count',
+    }
   const asset = items.them.assets[0]
   if (
     String(asset.assetid) !== expected.assetid ||
     Number(asset.appid) !== expected.appid ||
     Number(asset.amount) !== 1
   ) {
-    return { status: 'skipped', reason: 'unexpected_items' }
+    return { status: 'skipped', reason: 'item_mismatch' }
   }
   const details = steam.UserThem?.findAsset(expected.appid, asset.contextid, asset.assetid)
   if (!details) return { status: 'failed', reason: 'items_loading' }
   if (details.market_hash_name !== expected.market_hash_name)
-    return { status: 'skipped', reason: 'unexpected_items' }
+    return { status: 'skipped', reason: 'item_mismatch' }
   const button = document.getElementById('trade_confirmbtn')
-  if (!button?.getClientRects().length) return { status: 'failed', reason: 'not_active' }
+  if (!button?.getClientRects().length) return { status: 'skipped', reason: 'not_active' }
   if (!accept) return { status: 'matched' }
 
   if (
@@ -220,15 +223,16 @@ export async function findTrade(access: TradeAccess, item: Item) {
   try {
     const ids = await communityPage(access.relay, tradeList, async (page) => {
       return (await page.evaluate(`(() => {
-        if (String(window.g_steamID) !== ${JSON.stringify(access.account)}) return [];
+        if (String(window.g_steamID) !== ${JSON.stringify(access.account)}) return null;
         const ids = [...document.querySelectorAll('a[href]')].map((a) => {
           const url = new URL(a.href);
           return url.origin === location.origin && /^\\/tradeoffer\\/([1-9][0-9]{0,19})\\/$/.exec(url.pathname)?.[1];
         }).filter(Boolean);
         return [...new Set(ids)].slice(0, 5);
-      })()`)) as string[]
+      })()`)) as string[] | null
     })
-    if (!(await access.stillEnabled())) return { status: 'not_found' }
+    if (!ids) return { status: 'failed', reason: 'no_session' }
+    if (!(await access.stillEnabled())) return { status: 'none' }
     const matches = await Promise.all(
       ids
         .filter((id) => idPattern.test(id))
@@ -239,18 +243,20 @@ export async function findTrade(access: TradeAccess, item: Item) {
               community + '/tradeoffer/' + id + '/?l=english',
               (page) => inspectOnPage(page, access.account, id, item, false),
             )
-            return answer?.status === 'matched' ? id : null
+            return answer?.status === 'matched' ? id : answer?.status === 'failed' ? undefined : null
           } catch {
-            return null
+            return undefined
           }
         }),
     )
     const found = matches.filter(Boolean)
-    if (found.length === 1) return { status: 'found', tradeofferid: found[0] }
+    if (found.length > 1) return { status: 'ambiguous' }
+    if (matches.includes(undefined)) return { status: 'failed', reason: 'bad_response' }
+    return found.length === 1 ? { status: 'found', tradeofferid: found[0] } : { status: 'none' }
   } catch {
     // The backend's explicit tradeofferid can still be used by the plugin.
   }
-  return { status: 'not_found' }
+  return { status: 'failed', reason: 'network' }
 }
 
 export function validOfferID(id: unknown): id is string {

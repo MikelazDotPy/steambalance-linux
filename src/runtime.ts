@@ -1,13 +1,16 @@
 import { kind, listening, Page, targets } from './cdp'
 import { Host, Session } from './bridge'
 import { sitePlugin } from './site'
-import type { Build } from './update'
+import { home, type Build } from './update'
+import { setupId } from './configs'
+import type { Permissions } from './permissions'
 
 export const inspect = `(() => {
   const button=document.getElementById('booster-checkout__booster-topup')
   const outcomes=window.__SB_PLUGINS_MANIFEST__ && window.__sb_internal?._pluginOutcomes || []
   return {
     button:!!button?.getClientRects().length,
+    siteEnabled:window.__SB_PLUGINS_MANIFEST__?.linuxWebsiteEnabled!==false,
     siteReady:outcomes.some(p=>p.pluginId===${JSON.stringify(sitePlugin.id)} && p.ok),
     plugins:outcomes.filter(p=>p.pluginId!==${JSON.stringify(sitePlugin.id)}).map(p=>({id:p.pluginId,ok:p.ok}))
   }
@@ -23,7 +26,7 @@ export async function connect(host: Host, pages: Awaited<ReturnType<typeof targe
   let verified = false
   for (const t of pages.sort((a, b) => rank(a) - rank(b))) {
     const k = kind(t)
-    if (!k || host.sessions.has(t.id)) continue
+    if (!k || host.sessions.has(t.id) || (k === 'site' && !host.site.enabled)) continue
     if (k !== 'shared' && ![...host.sessions.values()].some((s) => s.kind === 'shared')) continue
     // Verify ownership before opening new sockets, not on every idle poll.
     if (!verified) {
@@ -44,8 +47,9 @@ export async function connect(host: Host, pages: Awaited<ReturnType<typeof targe
     }
   }
 }
-export async function runHost(build: Build, signal: AbortSignal) {
-  const host = new Host(build)
+export async function runHost(build: Build, signal: AbortSignal, permissions: Permissions) {
+  const id = setupId(home, permissions.native.persistentSetupId ? 'persistent' : 'session')
+  const host = new Host(build, undefined, id, permissions)
   let ready = false,
     misses = 0,
     since: number | undefined
@@ -64,12 +68,13 @@ export async function runHost(build: Build, signal: AbortSignal) {
           if (main && !ready) {
             const status = await main.page.evaluate(inspect)
             if (
-              status.button &&
+              (status.button || !permissions.plugins['booster-checkout']) &&
+              status.siteReady &&
               status.plugins.length === main.plugins.length &&
               status.plugins.every((p: any) => p.ok)
             ) {
               ready = true
-              console.log('Готово. Кнопка пополнения в Steam, плагинов:', status.plugins.length)
+              console.log('Готово. Запущено плагинов:', status.plugins.length)
             }
           }
         } catch (e) {

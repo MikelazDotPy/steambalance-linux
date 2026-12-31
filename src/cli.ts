@@ -1,9 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { home, load, rollback, root, state, update, type Build } from './update'
+import { home, load, rollback, root, state, update, verifyFramework, type Build } from './update'
 import { kind, listening, Page, port, targets } from './cdp'
 import { inspect, runHost } from './runtime'
+import { checkFramework } from './compat'
+import { patchCheckoutPopup } from './popup-compat'
+import { readPermissions, effectiveSite, setIdentityMode } from './permissions'
+import { siteTimeouts } from './site'
 
 const action = process.argv[2] ?? 'start'
 const flags = process.argv.slice(3)
@@ -74,10 +78,10 @@ async function status() {
   const page = new Page(t)
   try {
     await page.open()
-    const { button, plugins, siteReady } = await page.evaluate(inspect)
+    const { button, plugins, siteReady, siteEnabled } = await page.evaluate(inspect)
     console.log('Кнопка «Пополнить»:', button ? 'видна' : 'не найдена')
     console.log('Инициализировано плагинов:', plugins.filter((p: any) => p.ok).length)
-    console.log('Мост сайта SteamBalance:', siteReady ? 'готов' : 'не готов')
+    console.log('Мост сайта SteamBalance:', !siteEnabled ? 'отключён' : siteReady ? 'готов' : 'не готов')
   } finally {
     page.close()
   }
@@ -142,16 +146,17 @@ function selectBuild() {
 async function run() {
   const controller = new AbortController()
   for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => controller.abort())
+  const permissions = readPermissions()
   const build = selectBuild()
   describe(build)
   if (controller.signal.aborted) return
   await ensureSteam(controller.signal)
   try {
-    await runHost(build, controller.signal)
+    await runHost(build, controller.signal, permissions)
   } catch (e) {
     if (controller.signal.aborted || !state().previous || !listening()) throw e
     notify('Ошибка запуска плагинов. Возвращаю предыдущую сборку.')
-    await runHost(rollback(), controller.signal)
+    await runHost(rollback(), controller.signal, permissions)
   }
 }
 async function main() {
@@ -171,6 +176,7 @@ async function main() {
       console.log('Ярлыки удалены. Кэш и настройки сохранены. Для отключения порта перезапусти Steam.')
       break
     case 'start':
+      readPermissions()
       if (active()) {
         if (listening())
           Bun.spawn([steam, 'steam://open/main'], { stdout: 'ignore', stderr: 'ignore' }).unref()
@@ -200,6 +206,44 @@ async function main() {
       if (active() && !ok([...systemctl, 'stop', unit])) throw Error('Ошибка остановки')
       console.log('Для закрытия порта отладки выйди из Steam.')
       break
+    case 'identity': {
+      const mode = flags[0]
+      if (mode !== 'persistent' && mode !== 'session') throw Error('identity persistent или session')
+      setIdentityMode(mode === 'persistent')
+      console.log(
+        'Идентификатор со следующего запуска:',
+        mode === 'persistent' ? 'постоянный' : 'на один сеанс',
+      )
+      break
+    }
+    case 'permissions': {
+      const config = readPermissions()
+      console.log('Разрешения при следующем запуске с учётом зависимостей')
+      console.log(JSON.stringify({ ...config, site: effectiveSite(config) }, null, 2))
+      break
+    }
+    case 'audit': {
+      const site = effectiveSite(readPermissions())
+      const build = load()
+      describe(build)
+      const source = build.scripts['booster-framework']
+      const { calls, delegates } = checkFramework(source)
+      verifyFramework(build)
+      console.log('Проверка моста в изоляции пройдена. Steam и оформление заказа имитировались.')
+      console.log('Распознаны вызовы фреймворка:', calls.length, calls.join(', '))
+      console.log('Обработчики главного окна:', delegates.join(', '))
+      console.log(
+        'Разрешённые методы сайта при следующем запуске:',
+        Object.keys(siteTimeouts)
+          .filter((key) => site[key as keyof typeof site])
+          .join(', ') || 'нет',
+      )
+      console.log(
+        'Поправка фокуса Linux:',
+        patchCheckoutPopup(source).applied ? 'применима' : 'не подходит',
+      )
+      break
+    }
     case 'status':
       await status()
       break
@@ -211,7 +255,7 @@ async function main() {
       break
     default:
       throw Error(
-        'Команды: install, start [--offline], run, status, stop, update, rollback, autostart on|off, uninstall',
+        'Команды: install, start [--offline], run, status, audit, permissions, identity persistent|session, stop, update, rollback, autostart on|off, uninstall',
       )
   }
 }

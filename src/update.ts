@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
+import { checkFramework } from './compat'
 import { createHash } from 'node:crypto'
 import policy from './policy.json'
 
@@ -24,6 +24,7 @@ export type Plugin = {
   grantedCapabilities: string[]
   allowedHosts?: string[]
   subscribeTopics?: string[]
+  required?: boolean
 }
 export type Release = { id: string; version: string; plugins: Plugin[]; hashes: Record<string, string> }
 export type Build = Release & { scripts: Record<string, string> }
@@ -46,11 +47,40 @@ export function state(): State {
 }
 export function validate(meta: Plugin, expected: string) {
   const { id, version, ...rest } = meta
+  const limit = policy[expected as keyof typeof policy] as Omit<Plugin, 'id' | 'version'>
+  // Manifest arrays are sets. A reorder or dropping an unused permission
+  // should not prevent an otherwise compatible upgrade.
+  const allowed = (values: string[] | undefined, ceiling: string[] = []) =>
+    Array.isArray(values) &&
+    values.every((value) => ceiling.includes(value)) &&
+    new Set(values).size === values.length
   if (
     id !== expected ||
     !ids.includes(id) ||
+    typeof version !== 'string' ||
     !validVersion.test(version) ||
-    !isDeepStrictEqual(rest, policy[id as keyof typeof policy])
+    Object.keys(rest).some(
+      (k) =>
+        ![
+          'apiVersion',
+          'contextKinds',
+          'urlPatterns',
+          'grantedCapabilities',
+          'allowedHosts',
+          'subscribeTopics',
+          'required',
+        ].includes(k),
+    ) ||
+    (rest.required !== undefined && typeof rest.required !== 'boolean') ||
+    rest.apiVersion !== limit.apiVersion ||
+    !allowed(rest.contextKinds, limit.contextKinds) ||
+    rest.contextKinds.length === 0 ||
+    !allowed(rest.urlPatterns, limit.urlPatterns) ||
+    (rest.contextKinds.includes('web') && !rest.urlPatterns.length) ||
+    !allowed(rest.grantedCapabilities, limit.grantedCapabilities) ||
+    !allowed(rest.allowedHosts ?? [], limit.allowedHosts) ||
+    (rest.grantedCapabilities.includes('net') && !rest.allowedHosts?.length) ||
+    !allowed(rest.subscribeTopics ?? [], limit.subscribeTopics)
   )
     throw Error(
       'Несовместимый API или изменились разрешения ' + expected + '. Проверьте src/policy.json.',
@@ -153,6 +183,24 @@ export function rollback() {
   save(statePath, next)
   return build
 }
+// Never run downloaded code in the loader's own JS process. Only the candidate
+// framework, the loader source and the synthetic test are visible in this sandbox.
+export function verifyFramework(build: Build) {
+  const output = run(
+    [
+      'bash',
+      join(root, 'src/verify.sh'),
+      root,
+      process.execPath,
+      join(home, build.id, 'booster-framework.js'),
+      build.version,
+    ],
+    root,
+    12000,
+  )
+  if (!output.endsWith('fixture-ok')) throw Error('Фреймворк не прошёл проверку моста')
+}
+
 export function update(force = false) {
   mkdirSync(home, { recursive: true, mode: 0o700 })
   const old = state()
@@ -177,6 +225,8 @@ export function update(force = false) {
     rebuild(id, heads, false)
     result = load(id)
   }
+  checkFramework(result.scripts[repos[0]])
+  if (force || old.current !== id) verifyFramework(result)
   save(statePath, switchTo(old, id))
   return result
 }

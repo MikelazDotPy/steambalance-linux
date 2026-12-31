@@ -96,3 +96,17 @@ test('Чужой аккаунт, исходящие предметы, подме
     expect(f.submissions()).toBe(0)
   }
 })
+
+test('Ответы о причине пропуска обмена совпадают с контрактом Checkout', async () => {
+  const f = fixture()
+  f.window.g_rgCurrentTradeStatus.me.currency.push(1)
+  expect(await f.run(true)).toEqual({ status: 'skipped', reason: 'gives_items' })
+  f.window.g_rgCurrentTradeStatus.me.currency = []
+  f.window.g_rgCurrentTradeStatus.them.assets[0].amount = 2
+  expect(await f.run(true)).toEqual({ status: 'skipped', reason: 'item_mismatch' })
+  f.window.GTradeStateManager.m_eTradeOfferState = 2
+  expect(await f.run(true)).toEqual({ status: 'skipped', reason: 'not_active' })
+  f.window.g_steamID = ''
+  expect(await f.run(true)).toEqual({ status: 'failed', reason: 'no_session' })
+  expect(f.submissions()).toBe(0)
+})

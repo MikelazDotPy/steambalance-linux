@@ -1,6 +1,15 @@
+import { fullPermissions } from '../src/permissions'
 import { test, expect } from 'bun:test'
 import { join } from 'node:path'
-import { mkdtempSync, mkdirSync, rmSync, copyFileSync, writeFileSync, readFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  copyFileSync,
+  writeFileSync,
+  readFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { kind, type Target, Page } from '../src/cdp'
@@ -30,6 +39,7 @@ test('Только окна интерфейса и разрешённые HTTPS
     'https://steamcommunity.com:8443/',
     'https://example.com/',
     'http://steambalance.cc',
+    'blob:https://steambalance.cc/example',
     'https://steambalance.cc:8443/',
     'https://steambalance.cc.example.org/',
     'about:blank',
@@ -69,10 +79,11 @@ test('Пути конфигов и адреса сетевого моста ог
   for (const name of ['../foo', '..', '/tmp/file', '', 'a'.repeat(100)])
     expect(() => configName(name)).toThrow()
   expect(netUrl('https://steambalance.cc/api/payments', checkout).hostname).toBe('steambalance.cc')
+  expect(netUrl('https://steambalance.cc/file', checkout).pathname).toBe('/file')
+  expect(() => netUrl('https://steambalance.cc/api/../file', checkout, true)).toThrow()
   for (const url of [
     'https://steambalance.cc:8443/api/payments',
     'https://evil.org/api/payments',
-    'https://steambalance.cc/api/../file',
     'https://name@steambalance.cc/api/x',
     'http://steambalance.cc/api/x',
   ])
@@ -113,7 +124,7 @@ test('Откат на диске проверяет SHA-256 и сохраняе�
   try {
     const cache = join(fixture, '.local')
     mkdirSync(join(fixture, 'src'))
-    for (const name of ['update.ts', 'policy.json'])
+    for (const name of ['update.ts', 'policy.json', 'site.ts', 'compat.ts'])
       copyFileSync(join(root, 'src', name), join(fixture, 'src', name))
     const id = (c: string) => c.repeat(40) + '-' + c.repeat(40)
     const previous = id('a'),
@@ -151,7 +162,7 @@ test('Переключатель сохраняется только для то
     let account = '76561198000000001'
     page.bind = async () => {}
     page.evaluate = async (expr) => {
-      if (expr.includes(']("getSteamId",undefined)')) return { steamId: account }
+      if (expr.includes(']("getSteamId",')) return { steamId: account }
       source = expr
       return true
     }
@@ -175,5 +186,77 @@ test('Переключатель сохраняется только для то
     expect(await send('trades_accept', {})).toContain('disabled')
   } finally {
     rmSync(config, { force: true, recursive: true })
+  }
+})
+
+test('Запрет плагина действует во всех окнах, отключённый мост не устанавливается', async () => {
+  const permissions = fullPermissions()
+  permissions.plugins['booster-addfunds'] = false
+  permissions.site.enabled = false
+  const host = new Host(dummy, undefined, undefined, permissions)
+  for (const t of [main, store]) {
+    const session = new Session(host, new Page(t), kind(t)!)
+    expect(session.plugins.some((p) => p.id === 'booster-addfunds')).toBe(false)
+  }
+  expect(dummy.plugins).toHaveLength(5)
+  await expect(
+    new Session(host, new Page(target('https://steambalance.cc/')), 'site').install(),
+  ).rejects.toThrow('недоступна')
+})
+test('Диагностика и ссылки обмена сохраняются только при разрешении', async () => {
+  for (const enabled of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'sbl-test-permissions-'))
+    try {
+      const permissions = fullPermissions()
+      permissions.native.logUserData = permissions.native.persistTradeUrls = enabled
+      const host = new Host(dummy, dir, 'fixture-id', permissions)
+      const page = new Page(main)
+      let source = ''
+      page.bind = async () => {}
+      page.evaluate = async (expr) => {
+        source = expr
+        return true
+      }
+      await new Session(host, page, 'main').install()
+      const framework = JSON.parse(source.split('\n')[0].split('=')[1])._sec.frameworkToken
+      const skin = JSON.parse(
+        source
+          .split('window.__SB_PLUGIN_BOOT__=')
+          .find((s) => s.startsWith('{"id":"booster-skins",'))!
+          .split('\n')[0],
+      ).token
+      async function send(pluginId: string, token: string, op: string, args: object) {
+        page.onBinding!(JSON.stringify({ pluginId, token, op, args, requestId: 1 }))
+        await Bun.sleep(0)
+        expect(source).not.toContain('unavailable')
+      }
+      await send('booster-framework', framework, 'logUserData', {
+        login: 'test-user',
+        country: 'RU',
+        currency: 'RUB',
+      })
+      await send('booster-skins', skin, 'config_write', {
+        name: 'trade_urls',
+        data: { test: 'fake-url' },
+      })
+      await send('booster-skins', skin, 'config_read', { name: 'trade_urls' })
+      expect(source).toContain('fake-url')
+      const log = join(dir, 'booster-framework-user.json')
+      const links = join(dir, 'booster-skins-trade_urls.json')
+      expect(existsSync(log)).toBe(enabled)
+      expect(existsSync(links)).toBe(enabled)
+      if (enabled) {
+        expect(host.configs.read(log)).toEqual({
+          login: 'test-user',
+          region: 'RU',
+          currency: 'RUB',
+          setupId: 'fixture-id',
+        })
+        expect(readFileSync(log, 'utf8')).not.toContain('test-user')
+        expect(readFileSync(links, 'utf8')).not.toContain('fake-url')
+      }
+    } finally {
+      rmSync(dir, { recursive: true })
+    }
   }
 })
